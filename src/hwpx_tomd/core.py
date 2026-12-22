@@ -345,7 +345,7 @@ def autonum_text(auto_num) -> str:
 
     HWP 캡션의 「<표 Ⅱ-3>」에서 번호 3은 텍스트가 아니라 자동 번호 필드다. 이 요소를
     건너뛰면 정본에 「<표 Ⅱ->」만 남는다(2026-09 2차 검수에서 최종보고서 237곳 실측).
-    표·그림 번호만 풀고 각주 번호(FOOTNOTE)는 본문 흐름에 섞이지 않게 종전대로 무시한다.
+    표·그림 번호만 풀고 각주 글 앞의 번호(FOOTNOTE)는 :func:`note_lines`가 붙이므로 무시한다.
     """
     if (auto_num.get("numType") or "").upper() == "FOOTNOTE":
         return ""
@@ -356,6 +356,19 @@ def autonum_text(auto_num) -> str:
         prefix = fmt.get("prefixChar") or ""
         suffix = fmt.get("suffixChar") or ""
     return f"{prefix}{num}{suffix}"
+
+
+def note_mark(note) -> str:
+    """각주·미주(``<hp:footNote number="1" suffixChar=")">``)의 본문 표시. 번호가 없으면 빈 문자열."""
+    num = note.get("number") or ""
+    return f"{note.get('prefixChar') or ''}{num}{note.get('suffixChar') or ''}" if num else ""
+
+
+def note_lines(note, underline_ids=None) -> "list[str]":
+    """각주·미주의 글. 첫 줄 앞에 본문 표시와 같은 번호를 붙인다."""
+    body = render_cell_lines(note, underline_ids=underline_ids)
+    mark = note_mark(note)
+    return [f"{mark} {body[0]}", *body[1:]] if body and mark else body
 
 
 def arrow_text(cell) -> str:
@@ -393,6 +406,7 @@ def render_cell_lines(
     """
     lines: list[str] = []
     buf: list[str] = []
+    notes: list[str] = []
     ul: list = []  # 지금 들어와 있는 run들의 밑줄 run 식별자(아니면 None). 글상자 안 run이 겹칠 수 있어 스택
 
     def text_of(raw: str):
@@ -420,6 +434,10 @@ def render_cell_lines(
                 buf.append(text_of(t_full_text(child)))
             elif tag == "autoNum":
                 buf.append(text_of(autonum_text(child)))
+            elif tag in ("footNote", "endNote"):
+                # 글은 문단(칸) 뒤로 보낸다. 그 자리에 풀면 문장이 각주 글에서 끊긴다.
+                buf.append(text_of(note_mark(child)))
+                notes.extend(note_lines(child, underline_ids))
             elif tag == "tbl":
                 flush()
                 if hoisted is not None:
@@ -434,6 +452,7 @@ def render_cell_lines(
 
     rec(cell)
     flush()
+    lines.extend(notes)
     if not lines:
         arrow = arrow_text(cell)
         if arrow:
@@ -664,6 +683,7 @@ def render_block_lines(
     """
     lines: list[str] = []
     buf: list[str] = []
+    notes: list[str] = []
     ul: list = []
 
     def text_of(raw: str):
@@ -732,11 +752,16 @@ def render_block_lines(
                 buf.append(text_of(t_full_text(child)))
             elif tag == "autoNum":
                 buf.append(text_of(autonum_text(child)))
+            elif tag in ("footNote", "endNote"):
+                # 글은 문단(칸) 뒤로 보낸다. 그 자리에 풀면 문장이 각주 글에서 끊긴다.
+                buf.append(text_of(note_mark(child)))
+                notes.extend(note_lines(child, underline_ids))
             else:
                 rec(child)
 
     rec(para)
     flush()
+    lines.extend(notes)
     return lines
 
 

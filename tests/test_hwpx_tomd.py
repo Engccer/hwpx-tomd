@@ -1220,3 +1220,26 @@ def test_word_recall_autonum_letters_inserted(make_hwpx):
     res = convert(make_hwpx(body))
     assert "제3장" in res.markdown
     assert res.recall == 1.0
+
+
+def _note(tag, num, text):
+    return (
+        f'<hp:ctrl><hp:{tag} number="{num}" suffixChar=")"><hp:subList><hp:p><hp:run><hp:ctrl>'
+        f'<hp:autoNum num="{num}" numType="FOOTNOTE"/></hp:ctrl><hp:t> {text}</hp:t></hp:run></hp:p></hp:subList></hp:{tag}></hp:ctrl>'
+    )
+
+
+def test_note_does_not_break_sentence(make_hwpx):
+    """각주·미주 글이 문장 중간에 끼어들지 않고, 자리에는 번호를, 글은 문단 뒤에 둔다(0.5.3)."""
+    para = ("<hp:p><hp:run><hp:t>곽민지(2014)</hp:t>" + _note("footNote", 2, "곽민지. (2014). 직무분석.")
+            + "<hp:t>는 분석했음. 김경민(2022)</hp:t>" + _note("endNote", 3, "김경민. (2022). 워크숍.")
+            + "<hp:t>은 도출했음.</hp:t></hp:run></hp:p>")
+    lines = [ln for ln in to_markdown(make_hwpx(para)).splitlines() if ln]
+    assert lines == ["곽민지(2014)2)는 분석했음. 김경민(2022)3)은 도출했음.",
+                     "2) 곽민지. (2014). 직무분석.", "3) 김경민. (2022). 워크숍."]
+
+
+def test_note_in_cell(make_hwpx):
+    cell = tc(0, 0, "앞").replace("<hp:t>앞</hp:t>", "<hp:t>앞</hp:t>" + _note("footNote", 1, "출처") + "<hp:t>뒤</hp:t>")
+    md = to_markdown(make_hwpx("<hp:p><hp:run><hp:tbl><hp:tr>" + cell + "</hp:tr></hp:tbl></hp:run></hp:p>"), cell_br=True)
+    assert "| 앞1)뒤<br>1) 출처 |" in md
