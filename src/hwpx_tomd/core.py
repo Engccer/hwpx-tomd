@@ -285,6 +285,48 @@ def get_cell_addr(cell):
     return int(addr.get("colAddr", "0")), int(addr.get("rowAddr", "0"))
 
 
+# 이보다 낮은 행(HWPUNIT, 1/100pt)에는 글자 한 줄이 들어갈 수 없다(2pt)
+SLIVER_ROW_HEIGHT = 200
+
+
+def get_cell_height(cell) -> "int | None":
+    """셀의 높이(HWPUNIT). ``<hp:cellSz>``가 없으면 None."""
+    sz = cell.find("hp:cellSz", NS)
+    return int(sz.get("height")) if sz is not None and sz.get("height") else None
+
+
+def sliver_rows(spans: "list[tuple[int, int, int | None, bool]]", row_count: int) -> "set[int]":
+    """칸 경계가 미세하게 어긋나 생긴, 글자가 들어갈 수 없는 높이의 행 번호.
+
+    ``spans``는 (시작 행, 걸친 행 수, 높이, 글이 있는지). 행 높이는 칸 높이를 잇대어 구하며, 구할 수 없으면
+    판단하지 않는다. 지웠을 때 글이 있는 칸이 통째로 사라지는 행은 남긴다.
+    """
+    top = {0: 0}
+    changed = True
+    while changed:
+        changed = False
+        for r, rs, h, _ in spans:
+            if h is None:
+                continue
+            if r in top and r + rs not in top:
+                top[r + rs] = top[r] + h
+                changed = True
+            elif r + rs in top and r not in top:
+                top[r] = top[r + rs] - h
+                changed = True
+    out: "set[int]" = set()
+    for ri in range(row_count):
+        if any(r == ri and rs == 1 for r, rs, _, _ in spans):
+            continue
+        if ri not in top or ri + 1 not in top or not 0 <= top[ri + 1] - top[ri] < SLIVER_ROW_HEIGHT:
+            continue
+        drop = out | {ri}
+        if all(any(k not in drop for k in range(r, r + rs))
+               for r, rs, _, has_text in spans if has_text and r <= ri < r + rs):
+            out = drop
+    return out
+
+
 def get_cell_span(cell):
     """셀의 (rowSpan, colSpan)을 추출.
 
@@ -533,6 +575,7 @@ def render_table_md(
         return "\n\n".join(parts)
 
     cells = []
+    spans = []
     max_r = max_c = 0
     use_grid = True
     for row in get_table_rows(tbl):
@@ -542,7 +585,9 @@ def render_table_md(
                 use_grid = False
                 break
             rs, cs = get_cell_span(cell)
-            cells.append((r, col, rs, cs, cell_text(cell)))
+            text = cell_text(cell)
+            cells.append((r, col, rs, cs, text))
+            spans.append((r, rs, get_cell_height(cell), bool(text)))
             max_r = max(max_r, r + rs)
             max_c = max(max_c, col + cs)
         if not use_grid:
@@ -588,8 +633,11 @@ def render_table_md(
             for dc in range(cs):
                 if 0 <= r + dr < max_r and 0 <= col + dc < max_c:
                     continuation[r + dr][col + dc] = True
+    # 칸 경계가 미세하게 어긋난 자리의 행은 채우고 나면 위 행과 아래 행의 글이 섞인 가짜 행이 된다. 채우지 않을 때는
+    # 그 행에서 시작한 칸의 글이 다른 행에 없으므로 지우지 않는다.
+    slivers = sliver_rows(spans, max_r) if _fill_all(merge_fill) or _fill_vertical(merge_fill) else set()
     grid = [row for ri, row in enumerate(grid)
-            if not (any(continuation[ri]) and all(continuation[ri][ci] or anchor_empty[ri][ci] for ci in range(max_c)))]
+            if ri not in slivers and not (any(continuation[ri]) and all(continuation[ri][ci] or anchor_empty[ri][ci] for ci in range(max_c)))]
     if prune_empty:
         grid = prune_grid(grid)
     lines = []

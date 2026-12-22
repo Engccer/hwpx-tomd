@@ -5,6 +5,7 @@ HWPX로 보존 여부를 단언하고, recall 자가검증·암호화 예외·�
 검증한다. 이 결함들은 회귀가 잦으므로 가드를 명시적으로 둔다.
 """
 
+import re
 import zipfile
 
 import pytest
@@ -825,6 +826,36 @@ def test_all_continuation_row_dropped(make_hwpx):
     # 한 칸이라도 새 값이 있는 행은 남는다(ROWSPAN_TABLE 둘째 행 「우하」)
     kept = [ln for ln in to_markdown(make_hwpx(ROWSPAN_TABLE), merge_fill="vertical").splitlines() if ln.startswith("|")]
     assert kept[2] == "| 좌 | 우하 |"
+
+
+def _sliver_table(sliver):
+    """칸 경계가 어긋나 높이 ``sliver``짜리 행(1행)이 생긴 표. K.4의 내용 칸이 그 행에서 먼저 시작한다."""
+    def c(col, row, text, h, rs=1):
+        return tc(col, row, text, rowspan=rs).replace("</hp:tc>", f'<hp:cellSz width="1000" height="{h}"/></hp:tc>')
+    return (
+        "<hp:p><hp:run><hp:tbl>"
+        "<hp:tr>" + c(0, 0, "수업 실행", 3000 + sliver, 2) + c(1, 0, "보조기기", 3000) + "</hp:tr>"
+        "<hp:tr>" + c(1, 1, "인력 확충", 2000 + sliver, 2) + "</hp:tr>"
+        "<hp:tr>" + c(0, 2, "수업 평가", 2000) + "</hp:tr>"
+        "</hp:tbl></hp:run></hp:p>"
+    )
+
+
+def test_sliver_row_dropped_when_filled(make_hwpx):
+    """글자가 들어갈 수 없는 높이의 행은 칸 경계가 어긋난 자국이라 지운다(위 행과 아래 행이 섞인 가짜 행, 0.5.2)."""
+    def rows(sliver, **kw):
+        return [ln for ln in to_markdown(make_hwpx(_sliver_table(sliver)), **kw).splitlines() if ln.startswith("|")]
+    want = ["| 수업 실행 | 보조기기 |", "| --- | --- |", "| 수업 평가 | 인력 확충 |"]
+    for sliver in (1, 100):
+        assert rows(sliver, merge_fill="vertical") == want
+        assert rows(sliver, merge_fill=True) == want
+    # 높이가 있는 행은 칸이 실제로 어긋나게 겹친 것이라 남긴다
+    assert "| 수업 실행 | 인력 확충 |" in rows(1223, merge_fill="vertical")
+    # 채우지 않을 때 지우면 시작 칸의 글을 잃으므로 그대로 둔다
+    assert "|  | 인력 확충 |" in rows(1)
+    # 높이 정보가 없으면 판단하지 않는다
+    nosz = re.sub(r"<hp:cellSz[^>]*/>", "", _sliver_table(1))
+    assert "| 수업 실행 | 인력 확충 |" in to_markdown(make_hwpx(nosz), merge_fill="vertical")
 
 
 SPARSE_TABLE = (
