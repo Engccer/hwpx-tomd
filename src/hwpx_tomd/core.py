@@ -24,6 +24,7 @@ import os
 import posixpath
 import re
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,6 +109,17 @@ _MARKER_RE = re.compile(r"[①-⓿]")
 # 공백 정규화에 지워지지 않도록 같은 길이의 이스케이프 밑줄(\_)로 바꾼다.
 _UL_BLANK = "\\_"
 _UL_SPAN_RE = re.compile(r"<u>(.*?)</u>")
+
+# 글머리 기호의 사용자 정의 영역 글자(U+F000 + Wingdings 코드) → 모양이 같거나 가장 가까운 일반 글자.
+# 그대로 내면 글꼴이 없는 곳에서 보이지 않고 화면 낭독기도 읽지 못한다. 표에 없는 글자는 「•」로 낸다.
+_PRIVATE_BULLETS = {0xF000 + code: char for code, char in {
+    0x45: "☜", 0x46: "☞", 0x6C: "●", 0x6D: "❍", 0x6E: "■", 0x6F: "□", 0x70: "□", 0x71: "❑", 0x72: "❒",
+    0x73: "◆", 0x74: "◆", 0x75: "◆", 0x76: "❖", 0x77: "◆", 0x78: "☒", 0x9E: "·", 0x9F: "•", 0xA0: "▪",
+    0xA1: "○", 0xA2: "○", 0xA3: "○", 0xA4: "⊙", 0xA5: "◎", 0xA6: "❍", 0xA7: "▪", 0xA8: "□", 0xAA: "✦",
+    0xAB: "★", 0xAC: "✶", 0xAE: "✹", 0xAF: "✵", 0xD8: "➢", 0xDC: "➲", 0xE0: "→", 0xE8: "➔", 0xF0: "⇨",
+    0xFB: "✗", 0xFC: "✓", 0xFD: "☒", 0xFE: "☑",
+}.items()}
+_DEFAULT_BULLET = "•"
 
 
 def _format_ul_group(items: "list[str]") -> str:
@@ -364,9 +376,9 @@ def note_mark(note) -> str:
     return f"{note.get('prefixChar') or ''}{num}{note.get('suffixChar') or ''}" if num else ""
 
 
-def note_lines(note, underline_ids=None) -> "list[str]":
+def note_lines(note, underline_ids=None, bullets=None) -> "list[str]":
     """각주·미주의 글. 첫 줄 앞에 본문 표시와 같은 번호를 붙인다."""
-    body = render_cell_lines(note, underline_ids=underline_ids)
+    body = render_cell_lines(note, underline_ids=underline_ids, bullets=bullets)
     mark = note_mark(note)
     return [f"{mark} {body[0]}", *body[1:]] if body and mark else body
 
@@ -394,7 +406,8 @@ def arrow_text(cell) -> str:
 
 
 def render_cell_lines(
-    cell, hoisted: "list | None" = None, underline_ids: "frozenset[str] | None" = None
+    cell, hoisted: "list | None" = None, underline_ids: "frozenset[str] | None" = None,
+    bullets: "dict[str, str | None] | None" = None,
 ) -> list[str]:
     """표 셀 안의 텍스트를 문단별 라인 리스트로 추출(reading order 근사).
 
@@ -402,11 +415,13 @@ def render_cell_lines(
     중첩표(셀 안의 표)는 ``hoisted``가 주어지면 거기에 모아 두고(바깥 표 뒤에 별도 표로
     렌더), 없으면 종전대로 문단 경계를 지키며 평탄화한다. 텍스트가 전혀 없는 셀에
     화살표 선 도형만 있으면 화살표 글자 한 줄을 돌려준다. ``underline_ids``가 주어지면 그
-    charPr을 참조하는 run을 밑줄 표기(:func:`_format_ul_group`)로 낸다.
+    charPr을 참조하는 run을 밑줄 표기(:func:`_format_ul_group`)로 낸다. ``bullets``는
+    :func:`_bullet_symbols`의 결과이며, 글머리표 문단의 첫 글 앞에 기호를 붙인다.
     """
     lines: list[str] = []
     buf: list[str] = []
     notes: list[str] = []
+    marks = [""]  # 지금 들어와 있는 문단들의 아직 내지 않은 글머리 기호. 글상자·중첩표의 문단이 겹쳐 스택
     ul: list = []  # 지금 들어와 있는 run들의 밑줄 run 식별자(아니면 None). 글상자 안 run이 겹칠 수 있어 스택
 
     def text_of(raw: str):
@@ -416,7 +431,8 @@ def render_cell_lines(
         if buf:
             s = _join_buf(buf)
             if s:
-                lines.append(s)
+                lines.append(f"{marks[-1]} {s}" if marks[-1] else s)
+                marks[-1] = ""
             buf.clear()
 
     def rec(node):
@@ -424,8 +440,10 @@ def render_cell_lines(
             tag = localname(child.tag)
             if tag == "p":
                 flush()
+                marks.append(_bullet_of(child, bullets) or "")
                 rec(child)
                 flush()
+                marks.pop()
             elif tag == "run" and underline_ids:
                 ul.append(id(child) if child.get("charPrIDRef") in underline_ids else None)
                 rec(child)
@@ -437,7 +455,7 @@ def render_cell_lines(
             elif tag in ("footNote", "endNote"):
                 # 글은 문단(칸) 뒤로 보낸다. 그 자리에 풀면 문장이 각주 글에서 끊긴다.
                 buf.append(text_of(note_mark(child)))
-                notes.extend(note_lines(child, underline_ids))
+                notes.extend(note_lines(child, underline_ids, bullets))
             elif tag == "tbl":
                 flush()
                 if hoisted is not None:
@@ -460,17 +478,18 @@ def render_cell_lines(
     return lines
 
 
-def caption_lines(obj, underline_ids=None) -> "tuple[str | None, list[str]]":
+def caption_lines(obj, underline_ids=None, bullets=None) -> "tuple[str | None, list[str]]":
     """표·그림 개체의 <hp:caption>(있으면) → (side, 캡션 줄 목록). 캡션은 본문이다."""
     for c in obj:
         if localname(c.tag) == "caption":
-            return (c.get("side") or "BOTTOM").upper(), render_cell_lines(c, underline_ids=underline_ids)
+            return (c.get("side") or "BOTTOM").upper(), render_cell_lines(
+                c, underline_ids=underline_ids, bullets=bullets)
     return None, []
 
 
-def with_caption(md: str, obj, underline_ids=None) -> str:
+def with_caption(md: str, obj, underline_ids=None, bullets=None) -> str:
     """표 Markdown 앞뒤에 그 표 자신의 캡션을 붙인다(side=TOP이면 앞, 그 밖은 뒤)."""
-    side, caps = caption_lines(obj, underline_ids)
+    side, caps = caption_lines(obj, underline_ids, bullets)
     if not caps:
         return md
     return "\n".join(caps + [md]) if side == "TOP" else "\n".join([md] + caps)
@@ -557,7 +576,7 @@ def table_to_markdown(
 
 def render_table_md(
     tbl, cell_br: bool = False, merge_fill: MergeFill = False, prune_empty: bool = False,
-    underline_ids: "frozenset[str] | None" = None,
+    underline_ids: "frozenset[str] | None" = None, bullets: "dict[str, str | None] | None" = None,
 ) -> str:
     """표를 Markdown으로 변환한다.
 
@@ -582,15 +601,16 @@ def render_table_md(
     hoisted: list = []
 
     def cell_text(cell):
-        return sep.join(render_cell_lines(cell, hoisted, underline_ids)).replace("|", "\\|")
+        return sep.join(render_cell_lines(cell, hoisted, underline_ids, bullets)).replace("|", "\\|")
 
     def with_hoisted(md: str) -> str:
         parts = [md] if md else []
         for inner in hoisted:
             inner_md = render_table_md(inner, cell_br=cell_br, merge_fill=merge_fill,
-                                       prune_empty=prune_empty, underline_ids=underline_ids)
+                                       prune_empty=prune_empty, underline_ids=underline_ids,
+                                       bullets=bullets)
             if inner_md:
-                parts.append(with_caption(inner_md, inner, underline_ids))  # 호이스팅된 표의 캡션도 함께
+                parts.append(with_caption(inner_md, inner, underline_ids, bullets))  # 호이스팅된 표의 캡션도 함께
         return "\n\n".join(parts)
 
     cells = []
@@ -670,6 +690,7 @@ def render_table_md(
 def render_block_lines(
     para, cell_br: bool = False, merge_fill: MergeFill = False, image_ctx=None,
     prune_empty: bool = False, underline_ids: "frozenset[str] | None" = None,
+    bullets: "dict[str, str | None] | None" = None,
 ) -> list[str]:
     """최상위 문단을 reading order로 순회하며 라인 리스트를 생성한다.
 
@@ -679,11 +700,13 @@ def render_block_lines(
     재방문하지 않아 본문/표 텍스트 중복을 막는다.
 
     ``merge_fill``은 표 병합 칸 채우기 옵션으로 :func:`render_table_md`에 전달된다.
-    ``underline_ids``는 밑줄 charPr id 집합이다(:func:`render_cell_lines`와 같은 방식).
+    ``underline_ids``는 밑줄 charPr id 집합, ``bullets``는 문단 모양별 글머리 기호다
+    (:func:`render_cell_lines`와 같은 방식).
     """
     lines: list[str] = []
     buf: list[str] = []
     notes: list[str] = []
+    marks = [_bullet_of(para, bullets) or ""]
     ul: list = []
 
     def text_of(raw: str):
@@ -693,16 +716,17 @@ def render_block_lines(
         if buf:
             s = _join_buf(buf)
             if s:
-                lines.append(s)
+                lines.append(f"{marks[-1]} {s}" if marks[-1] else s)
+                marks[-1] = ""
             buf.clear()
 
     def caption_of(obj):
         """개체의 캡션. 1×1 래퍼 표면 실제로 렌더되는 안쪽 표의 캡션까지 본다(래퍼·안쪽 둘 다 있으면 순서대로)."""
-        side, caps = caption_lines(obj, underline_ids)
+        side, caps = caption_lines(obj, underline_ids, bullets)
         if localname(obj.tag) == "tbl":
             inner = unwrap_wrapper_table(obj)
             if inner is not obj:
-                iside, icaps = caption_lines(inner, underline_ids)
+                iside, icaps = caption_lines(inner, underline_ids, bullets)
                 if icaps:
                     side, caps = (side or iside), caps + icaps
         return side, caps
@@ -713,7 +737,8 @@ def render_block_lines(
             if tag == "tbl":
                 flush()
                 md = render_table_md(child, cell_br=cell_br, merge_fill=merge_fill,
-                                     prune_empty=prune_empty, underline_ids=underline_ids)
+                                     prune_empty=prune_empty, underline_ids=underline_ids,
+                                     bullets=bullets)
                 side, caps = caption_of(child)
                 if side == "TOP":
                     lines.extend(caps)
@@ -742,8 +767,10 @@ def render_block_lines(
                     lines.extend(caps)
             elif tag == "p":
                 flush()
+                marks.append(_bullet_of(child, bullets) or "")
                 rec(child)
                 flush()
+                marks.pop()
             elif tag == "run" and underline_ids:
                 ul.append(id(child) if child.get("charPrIDRef") in underline_ids else None)
                 rec(child)
@@ -755,7 +782,7 @@ def render_block_lines(
             elif tag in ("footNote", "endNote"):
                 # 글은 문단(칸) 뒤로 보낸다. 그 자리에 풀면 문장이 각주 글에서 끊긴다.
                 buf.append(text_of(note_mark(child)))
-                notes.extend(note_lines(child, underline_ids))
+                notes.extend(note_lines(child, underline_ids, bullets))
             else:
                 rec(child)
 
@@ -792,23 +819,29 @@ def _multiset_recall(src: "Counter[str]", out: "Counter[str]") -> float:
     return matched / total
 
 
-def _read_underline_ids(filepath: PathLike) -> "tuple[frozenset[str], str | None]":
-    """``Contents/header.xml``에서 밑줄(``<hh:underline type != NONE>``) charPr id 집합을 읽는다.
+def _read_header(filepath: PathLike):
+    """``Contents/header.xml``의 (root, 오류). header가 없으면 (None, None).
 
-    header가 없으면 빈 집합(밑줄 없음). 불법 제어문자를 지우고도 파싱할 수 없으면 본문 변환은 계속하고
-    두 번째 값으로 경고 문구를 돌려준다(밑줄은 선택 기능이라 변환 전체를 멈추지 않는다).
+    꺼낼 수 없거나 불법 제어문자를 지우고도 파싱할 수 없으면 (None, 예외)를 돌려준다. 서식을 못 읽어도 본문 변환은 계속한다.
     """
     with zipfile.ZipFile(filepath, "r") as zf:
         if "Contents/header.xml" not in zf.namelist():
-            return frozenset(), None
-        raw = zf.read("Contents/header.xml")
+            return None, None
+        try:
+            raw = zf.read("Contents/header.xml")
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            return None, exc
     try:
-        head = _parse_section_xml(raw)
+        return _parse_section_xml(raw), None
     except _XML_PARSE_ERROR as exc:
         try:  # 본문과 같은 불법 제어문자 복구를 한 번 시도한다
-            head = _parse_section_xml(_ILLEGAL_XML_BYTES.sub(b"", raw))
+            return _parse_section_xml(_ILLEGAL_XML_BYTES.sub(b"", raw)), None
         except _XML_PARSE_ERROR:
-            return frozenset(), f"header.xml을 읽지 못해 밑줄을 표시하지 못했습니다: {exc}"
+            return None, exc
+
+
+def _underline_ids(head) -> "frozenset[str]":
+    """밑줄(``<hh:underline type != NONE>``)이 걸린 charPr id 집합."""
     ids = set()
     for cp in head.iter():
         if localname(cp.tag) != "charPr" or cp.get("id") is None:
@@ -816,7 +849,103 @@ def _read_underline_ids(filepath: PathLike) -> "tuple[frozenset[str], str | None
         for sub in cp:
             if localname(sub.tag) == "underline" and (sub.get("type") or "NONE").upper() != "NONE":
                 ids.add(cp.get("id"))
-    return frozenset(ids), None
+    return frozenset(ids)
+
+
+def _bullet_symbol(bullet, checked: bool) -> str:
+    """``<hh:bullet>`` 정의의 기호. 그림 글머리표는 「•」, 체크된 확인란은 ``checkedChar``."""
+    if bullet.get("useImage") == "1":
+        return _DEFAULT_BULLET
+    char = (bullet.get("char") or "").strip()
+    if checked and any(sub.get("checkable") == "1" for sub in bullet):
+        char = (bullet.get("checkedChar") or "").strip() or char
+    # 사용자 정의 영역: U+E000~U+F8FF, U+F0000 이상
+    return "".join(_PRIVATE_BULLETS.get(ord(c), _DEFAULT_BULLET)
+                   if "\ue000" <= c <= "\uf8ff" or c >= "\U000f0000" else c for c in char)
+
+
+def _bullet_symbols(head) -> "dict[str, str | None]":
+    """글머리표가 걸린 paraPr id → 기호. 가리키는 정의가 없으면 None.
+
+    한컴 저장본은 ``<hh:bullet>``의 id가 서로 달라 ``idRef``가 id를 가리킨다. hwp2hwpx 변환본은 id가 모두 1이고
+    ``idRef``가 정의된 차례(1부터)를 가리키므로, id가 겹치면 차례로 찾는다.
+    """
+    defs = [el for el in head.iter() if localname(el.tag) == "bullet"]
+    by_ref = {el.get("id"): el for el in defs}
+    if len(by_ref) < len(defs):
+        by_ref = {str(n): el for n, el in enumerate(defs, 1)}
+    out: "dict[str, str | None]" = {}
+    for pp in head.iter():
+        if localname(pp.tag) != "paraPr" or pp.get("id") is None:
+            continue
+        for sub in pp:
+            if localname(sub.tag) == "heading" and (sub.get("type") or "").upper() == "BULLET":
+                bullet = by_ref.get(sub.get("idRef"))
+                out[pp.get("id")] = None if bullet is None else _bullet_symbol(bullet, pp.get("checked") == "1")
+    return out
+
+
+def _bullet_of(para, bullets: "dict[str, str | None] | None") -> "str | None":
+    """문단의 글머리 기호. 글머리표가 없으면 빈 문자열, 정의를 찾지 못했으면 None."""
+    return bullets.get(para.get("paraPrIDRef"), "") if bullets else ""
+
+
+def _first_word(node) -> str:
+    """문단 자신의 첫 낱말(안쪽 문단의 글은 빼고). 글이 없으면 빈 문자열."""
+    for child in node:
+        tag = localname(child.tag)
+        if tag == "p":
+            continue
+        if tag == "t":
+            text = t_full_text(child)
+        elif tag == "autoNum":
+            text = autonum_text(child)
+        elif tag in ("footNote", "endNote"):
+            text = note_mark(child)
+        else:
+            text = _first_word(child)
+        if text.strip():
+            return text.split()[0]
+    return ""
+
+
+def _bullet_loss(roots, bullets: "dict[str, str | None]", markdown: str, underline: bool) -> "list[str]":
+    """글머리표 보존 가드: 글이 있는 글머리표 문단보다 출력의 기호가 적으면 경고 문구.
+
+    recall 3종은 ``<hp:t>``만 세어 이 손실을 못 본다. 기호 개수만 세면 병합 칸 채우기로 되풀이된 기호가 다른 문단의
+    손실을 가리므로 「기호 + 첫 낱말」마다 센다.
+    """
+    def norm(text: str) -> str:
+        text = text.replace("\\|", "|")
+        if underline:
+            text = re.sub(r"</?u>", "", text).replace(_UL_BLANK, " ")
+        return re.sub(r"[^\S\n]+", " ", text)
+
+    expected: "Counter[tuple[str, str]]" = Counter()
+    undefined = 0
+    for root in roots:
+        for para in root.iter():
+            if localname(para.tag) != "p":
+                continue
+            symbol = _bullet_of(para, bullets)
+            word = _first_word(para) if symbol != "" else ""
+            if not word:
+                continue
+            if symbol is None:
+                undefined += 1
+            else:
+                expected[symbol, norm(f"{symbol} {word}")] += 1
+    out = norm(markdown)
+    lost: "Counter[str]" = Counter()
+    for (symbol, key), n in expected.items():
+        lost[symbol] += max(0, n - out.count(key))
+    warnings = []
+    if any(lost.values()):
+        detail = " ".join(f"{c}×{n}" for c, n in sorted(lost.items()) if n)
+        warnings.append(f"글머리표 기호가 렌더링 중 누락되었습니다: {detail}. 항목 구분이 사라졌을 수 있으니 확인하세요.")
+    if undefined:
+        warnings.append(f"글머리표 정의를 찾지 못해 기호 없이 낸 문단이 {undefined}개 있습니다.")
+    return warnings
 
 
 def _underline_source(roots, underline_ids: "frozenset[str]") -> "list[list[str]]":
@@ -1097,6 +1226,7 @@ def _read_section_roots(filepath: PathLike) -> "tuple[list, dict[str, int]]":
 def _render_roots(
     roots, cell_br: bool, merge_fill: MergeFill = False, image_ctx=None,
     prune_empty: bool = False, underline_ids: "frozenset[str] | None" = None,
+    bullets: "dict[str, str | None] | None" = None,
 ) -> tuple[str, set[str], str]:
     """section root들을 (Markdown 문자열, 원본 단어 집합, 원본 ``<hp:t>`` 텍스트)로 변환.
 
@@ -1155,7 +1285,7 @@ def _render_roots(
                 all_lines += render_block_lines(
                     child, cell_br=cell_br, merge_fill=merge_fill,
                     image_ctx=image_ctx, prune_empty=prune_empty,
-                    underline_ids=underline_ids,
+                    underline_ids=underline_ids, bullets=bullets,
                 )
 
     # 연속 빈 줄 정리
@@ -1188,10 +1318,11 @@ def convert(
 
     reading order 재귀 순회로 글상자(drawText) 내부 본문까지 수집하고
     ``<hp:t>`` 내부 tail 텍스트(객관식 선택지 등)를 보존한다. 표는 Markdown으로
-    변환하며 표 서브트리는 재방문하지 않는다. 변환 후 세 가지 자가검증을 수행한다:
+    변환하며 표 서브트리는 재방문하지 않는다. 문단 모양으로 넣은 글머리표는
+    ``header.xml``에서 기호를 읽어 문단의 첫 글 앞에 붙인다. 변환 후 네 가지 자가검증을 수행한다:
     단어 집합 recall, 글자 멀티셋 recall(:attr:`ConversionResult.char_recall`),
-    그리고 객관식 마커 보존 가드. 앞 둘은 ``recall_threshold`` 미만이면 경고를,
-    마커 가드는 마커가 하나라도 줄면(임계값 무관) 경고를 결과에 담는다.
+    객관식 마커 보존 가드, 글머리표 보존 가드. 앞 둘은 ``recall_threshold`` 미만이면 경고를,
+    두 가드는 마커나 기호가 하나라도 줄면(임계값 무관) 경고를 결과에 담는다.
     ``underline=True``이면 밑줄 보존 가드도 함께 수행한다.
 
     recall의 한계: 단어/글자 recall은 ``<hp:t>`` 텍스트 기준이라 그림
@@ -1230,9 +1361,12 @@ def convert(
     """
     roots, sanitized = _read_section_roots(filepath)
     underline_ids: "frozenset[str] | None" = None
-    header_warning = None
-    if underline:
-        underline_ids, header_warning = _read_underline_ids(filepath)
+    bullets: "dict[str, str | None]" = {}
+    head, header_error = _read_header(filepath)
+    if head is not None:
+        bullets = _bullet_symbols(head)
+        if underline:
+            underline_ids = _underline_ids(head)
 
     image_ctx = None
     if image_dir is not None:
@@ -1242,7 +1376,7 @@ def convert(
 
     markdown, gt_words, src_text = _render_roots(
         roots, cell_br=cell_br, merge_fill=merge_fill, image_ctx=image_ctx,
-        prune_empty=prune_empty, underline_ids=underline_ids,
+        prune_empty=prune_empty, underline_ids=underline_ids, bullets=bullets,
     )
     image_count = count_images(roots)
 
@@ -1297,8 +1431,12 @@ def convert(
             "표 셀 병합·중첩 구조에서 마커가 빠졌을 수 있으니 확인하세요."
         )
 
-    if header_warning:
-        warnings.append(header_warning)
+    if header_error:
+        warnings.append(f"header.xml을 읽지 못해 글머리표를 표시하지 못했습니다: {header_error}")
+        if underline:
+            warnings.append(f"header.xml을 읽지 못해 밑줄을 표시하지 못했습니다: {header_error}")
+    if bullets:
+        warnings.extend(_bullet_loss(roots, bullets, markdown, underline))
     if underline_ids:
         ul_warning = _underline_loss(_underline_source(roots, underline_ids), markdown)
         if ul_warning:
