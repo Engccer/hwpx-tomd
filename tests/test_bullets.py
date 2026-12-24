@@ -188,6 +188,20 @@ def test_damaged_header_entry_converts_and_warns(make_hwpx):
     assert len(res.warnings) == 1 and "header.xml" in res.warnings[0]
 
 
+@pytest.mark.parametrize("offset, value", [(10, 99), (10, 12), (8, 1)], ids=["method-99", "bzip2", "encrypted-flag"])
+def test_unreadable_header_entry_converts_and_warns(make_hwpx, offset, value):
+    """zip 목록의 header.xml 항목(압축 방식·암호화 표시)이 손상돼도 본문은 변환한다."""
+    path = make_hwpx(para(1, t("항목")), header_xml=HANCOM)
+    raw = bytearray(path.read_bytes())
+    entry = raw.rfind(b"Contents/header.xml") - 46  # 중앙 디렉터리 항목의 시작
+    assert raw[entry:entry + 4] == b"PK\x01\x02"
+    raw[entry + offset] = value
+    path.write_bytes(raw)
+    res = convert(path)
+    assert res.markdown == "항목"
+    assert len(res.warnings) == 1 and "header.xml" in res.warnings[0]
+
+
 def test_header_with_control_bytes_recovered(make_hwpx):
     head = HANCOM.replace("<hh:refList>", "<hh:refList>\x00")
     assert to_markdown(make_hwpx(para(2, t("항목")), header_xml=head)) == "- 항목"
@@ -199,18 +213,40 @@ def test_undefined_bullet_reference_warns(make_hwpx):
     assert any("글머리표" in w and "1개" in w for w in res.warnings)
 
 
-def test_guard_counts_lost_bullets_even_when_fill_repeats_others(make_hwpx, monkeypatch):
-    """채우기로 되풀이된 기호가 다른 문단에서 빠진 기호를 가리지 않는다."""
-    body = (para(0, table(cell(0, 0, para(2, t("머리")), rowspan=2) + cell(1, 0, para(0, t("하나"))),
-                          cell(1, 1, para(0, t("둘")))))
-            + para(2, t("본문 항목")))
-    path = make_hwpx(body, header_xml=HANCOM)
+@pytest.mark.parametrize("other", [
+    para(2, t("교사 의견")),
+    para(2, t("학생은 스스로 정한다")),  # 첫 낱말이 사라진 문단의 첫 낱말로 시작한다
+    para(0, t("- 학생 명단")),  # 직접 친 같은 기호
+    para(0, table(cell(0, 0, para(2, t("학생 현황")), rowspan=2) + cell(1, 0, para(0, t("하나"))),
+                  cell(1, 1, para(0, t("둘"))))),  # 채우기로 되풀이된 같은 글
+], ids=["different", "prefix", "typed", "filled"])
+def test_guard_reports_each_lost_bullet(make_hwpx, monkeypatch, other):
+    """다른 문단에 같은 글자가 있어도 빠진 글머리표를 가리지 않는다."""
+    path = make_hwpx(para(2, t("학생 현황")) + other, header_xml=HANCOM)
     assert convert(path, merge_fill=True).warnings == []
-    real = core.render_block_lines
-    monkeypatch.setattr(core, "render_block_lines",
-                        lambda *a, **kw: [ln.replace("- 본문", "본문") for ln in real(*a, **kw)])
-    warnings = convert(path, merge_fill=True).warnings
+    real, calls = core.render_block_lines, []
+
+    def drop_first(*a, **kw):
+        calls.append(1)
+        out = real(*a, **kw)
+        return [] if len(calls) == 1 else out
+
+    monkeypatch.setattr(core, "render_block_lines", drop_first)
+    warnings = convert(path, merge_fill=True, recall_threshold=0).warnings
     assert len(warnings) == 1 and "글머리표" in warnings[0] and "-×1" in warnings[0]
+
+
+def test_guard_no_false_alarm_on_escaped_pipe_in_cell(make_hwpx):
+    body = para(0, table(cell(0, 0, para(2, t("\\|x\\| 노름")))))
+    assert convert(make_hwpx(body, header_xml=HANCOM)).warnings == []
+
+
+def test_guard_no_false_alarm_on_underlined_blank_before_table(make_hwpx):
+    body = ('<hp:p paraPrIDRef="2"><hp:run charPrIDRef="1"><hp:t>   </hp:t></hp:run><hp:run charPrIDRef="0">'
+            + table(cell(0, 0, para(0, t("칸")))) + "<hp:t>서명</hp:t></hp:run></hp:p>")
+    res = convert(make_hwpx(body, header_xml=HANCOM), underline=True)
+    assert [ln for ln in res.markdown.splitlines() if ln] == ["- \\_\\_\\_", "| 칸 |", "| --- |", "서명"]
+    assert res.warnings == []
 
 
 def test_guard_accepts_escapes_and_split_runs(make_hwpx):

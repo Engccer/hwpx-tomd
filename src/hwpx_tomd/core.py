@@ -24,7 +24,6 @@ import os
 import posixpath
 import re
 import zipfile
-import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -120,6 +119,9 @@ _PRIVATE_BULLETS = {0xF000 + code: char for code, char in {
     0xFB: "✗", 0xFC: "✓", 0xFD: "☒", 0xFE: "☑",
 }.items()}
 _DEFAULT_BULLET = "•"
+
+# 렌더링하는 동안 글머리 기호 앞에 두는 문단 번호. NUL은 XML에 올 수 없어 원문과 겹치지 않는다.
+_BULLET_TAG_RE = re.compile("\x00(\\d+)\x00")
 
 
 def _format_ul_group(items: "list[str]") -> str:
@@ -407,7 +409,7 @@ def arrow_text(cell) -> str:
 
 def render_cell_lines(
     cell, hoisted: "list | None" = None, underline_ids: "frozenset[str] | None" = None,
-    bullets: "dict[str, str | None] | None" = None,
+    bullets: "dict | None" = None,
 ) -> list[str]:
     """표 셀 안의 텍스트를 문단별 라인 리스트로 추출(reading order 근사).
 
@@ -416,7 +418,7 @@ def render_cell_lines(
     렌더), 없으면 종전대로 문단 경계를 지키며 평탄화한다. 텍스트가 전혀 없는 셀에
     화살표 선 도형만 있으면 화살표 글자 한 줄을 돌려준다. ``underline_ids``가 주어지면 그
     charPr을 참조하는 run을 밑줄 표기(:func:`_format_ul_group`)로 낸다. ``bullets``는
-    :func:`_bullet_symbols`의 결과이며, 글머리표 문단의 첫 글 앞에 기호를 붙인다.
+    :func:`_bullet_marks`의 결과이며, 글머리표 문단의 첫 글 앞에 기호를 붙인다.
     """
     lines: list[str] = []
     buf: list[str] = []
@@ -431,7 +433,7 @@ def render_cell_lines(
         if buf:
             s = _join_buf(buf)
             if s:
-                lines.append(f"{marks[-1]} {s}" if marks[-1] else s)
+                lines.append(marks[-1] + s)
                 marks[-1] = ""
             buf.clear()
 
@@ -440,7 +442,7 @@ def render_cell_lines(
             tag = localname(child.tag)
             if tag == "p":
                 flush()
-                marks.append(_bullet_of(child, bullets) or "")
+                marks.append(bullets.get(child, "") if bullets else "")
                 rec(child)
                 flush()
                 marks.pop()
@@ -576,7 +578,7 @@ def table_to_markdown(
 
 def render_table_md(
     tbl, cell_br: bool = False, merge_fill: MergeFill = False, prune_empty: bool = False,
-    underline_ids: "frozenset[str] | None" = None, bullets: "dict[str, str | None] | None" = None,
+    underline_ids: "frozenset[str] | None" = None, bullets: "dict | None" = None,
 ) -> str:
     """표를 Markdown으로 변환한다.
 
@@ -690,7 +692,7 @@ def render_table_md(
 def render_block_lines(
     para, cell_br: bool = False, merge_fill: MergeFill = False, image_ctx=None,
     prune_empty: bool = False, underline_ids: "frozenset[str] | None" = None,
-    bullets: "dict[str, str | None] | None" = None,
+    bullets: "dict | None" = None,
 ) -> list[str]:
     """최상위 문단을 reading order로 순회하며 라인 리스트를 생성한다.
 
@@ -700,13 +702,13 @@ def render_block_lines(
     재방문하지 않아 본문/표 텍스트 중복을 막는다.
 
     ``merge_fill``은 표 병합 칸 채우기 옵션으로 :func:`render_table_md`에 전달된다.
-    ``underline_ids``는 밑줄 charPr id 집합, ``bullets``는 문단 모양별 글머리 기호다
+    ``underline_ids``는 밑줄 charPr id 집합, ``bullets``는 문단별 글머리 기호다
     (:func:`render_cell_lines`와 같은 방식).
     """
     lines: list[str] = []
     buf: list[str] = []
     notes: list[str] = []
-    marks = [_bullet_of(para, bullets) or ""]
+    marks = [bullets.get(para, "") if bullets else ""]
     ul: list = []
 
     def text_of(raw: str):
@@ -716,7 +718,7 @@ def render_block_lines(
         if buf:
             s = _join_buf(buf)
             if s:
-                lines.append(f"{marks[-1]} {s}" if marks[-1] else s)
+                lines.append(marks[-1] + s)
                 marks[-1] = ""
             buf.clear()
 
@@ -767,7 +769,7 @@ def render_block_lines(
                     lines.extend(caps)
             elif tag == "p":
                 flush()
-                marks.append(_bullet_of(child, bullets) or "")
+                marks.append(bullets.get(child, "") if bullets else "")
                 rec(child)
                 flush()
                 marks.pop()
@@ -829,7 +831,7 @@ def _read_header(filepath: PathLike):
             return None, None
         try:
             raw = zf.read("Contents/header.xml")
-        except (zipfile.BadZipFile, zlib.error) as exc:
+        except Exception as exc:  # 손상된 자리에 따라 BadZipFile·zlib.error·RuntimeError·OSError 등이 난다
             return None, exc
     try:
         return _parse_section_xml(raw), None
@@ -885,64 +887,60 @@ def _bullet_symbols(head) -> "dict[str, str | None]":
     return out
 
 
-def _bullet_of(para, bullets: "dict[str, str | None] | None") -> "str | None":
-    """문단의 글머리 기호. 글머리표가 없으면 빈 문자열, 정의를 찾지 못했으면 None."""
-    return bullets.get(para.get("paraPrIDRef"), "") if bullets else ""
-
-
-def _first_word(node) -> str:
-    """문단 자신의 첫 낱말(안쪽 문단의 글은 빼고). 글이 없으면 빈 문자열."""
+def _has_own_text(node) -> bool:
+    """문단 자신의 글(안쪽 문단의 글은 빼고)이 있는지."""
     for child in node:
         tag = localname(child.tag)
         if tag == "p":
             continue
         if tag == "t":
-            text = t_full_text(child)
+            found = bool(t_full_text(child).strip())
         elif tag == "autoNum":
-            text = autonum_text(child)
+            found = bool(autonum_text(child).strip())
         elif tag in ("footNote", "endNote"):
-            text = note_mark(child)
+            found = bool(note_mark(child))
         else:
-            text = _first_word(child)
-        if text.strip():
-            return text.split()[0]
-    return ""
+            found = _has_own_text(child)
+        if found:
+            return True
+    return False
 
 
-def _bullet_loss(roots, bullets: "dict[str, str | None]", markdown: str, underline: bool) -> "list[str]":
-    """글머리표 보존 가드: 글이 있는 글머리표 문단보다 출력의 기호가 적으면 경고 문구.
-
-    recall 3종은 ``<hp:t>``만 세어 이 손실을 못 본다. 기호 개수만 세면 병합 칸 채우기로 되풀이된 기호가 다른 문단의
-    손실을 가리므로 「기호 + 첫 낱말」마다 센다.
-    """
-    def norm(text: str) -> str:
-        text = text.replace("\\|", "|")
-        if underline:
-            text = re.sub(r"</?u>", "", text).replace(_UL_BLANK, " ")
-        return re.sub(r"[^\S\n]+", " ", text)
-
-    expected: "Counter[tuple[str, str]]" = Counter()
+def _bullet_marks(roots, symbols: "dict[str, str | None]") -> "tuple[dict, dict[str, str], int]":
+    """(문단 → 렌더러가 붙일 「번호 + 기호 + 공백」, 글이 있는 문단의 번호 → 기호, 정의를 찾지 못한 문단 수)."""
+    marks: dict = {}
+    expected: "dict[str, str]" = {}
     undefined = 0
+    if not symbols:
+        return marks, expected, undefined
     for root in roots:
         for para in root.iter():
-            if localname(para.tag) != "p":
+            symbol = symbols.get(para.get("paraPrIDRef"), "") if localname(para.tag) == "p" else ""
+            if symbol == "":
                 continue
-            symbol = _bullet_of(para, bullets)
-            word = _first_word(para) if symbol != "" else ""
-            if not word:
-                continue
+            has_text = _has_own_text(para)
             if symbol is None:
-                undefined += 1
-            else:
-                expected[symbol, norm(f"{symbol} {word}")] += 1
-    out = norm(markdown)
-    lost: "Counter[str]" = Counter()
-    for (symbol, key), n in expected.items():
-        lost[symbol] += max(0, n - out.count(key))
+                undefined += has_text
+                continue
+            n = str(len(marks))
+            marks[para] = f"\x00{n}\x00{symbol} "
+            if has_text:
+                expected[n] = symbol
+    return marks, expected, undefined
+
+
+def _bullet_warnings(expected: "dict[str, str]", undefined: int, markdown: str) -> "list[str]":
+    """글머리표 보존 가드: 글이 있는 글머리표 문단의 기호가 출력에 없으면 경고 문구.
+
+    recall 3종은 ``<hp:t>``만 세어 이 손실을 못 본다. 문단 번호로 세므로 병합 칸 채우기로 되풀이된 기호나 직접 친
+    같은 기호가 손실을 가리지 않는다. ``markdown``은 번호를 지우기 전의 출력이다.
+    """
     warnings = []
-    if any(lost.values()):
-        detail = " ".join(f"{c}×{n}" for c, n in sorted(lost.items()) if n)
-        warnings.append(f"글머리표 기호가 렌더링 중 누락되었습니다: {detail}. 항목 구분이 사라졌을 수 있으니 확인하세요.")
+    found = set(_BULLET_TAG_RE.findall(markdown))
+    lost = Counter(symbol for n, symbol in expected.items() if n not in found)
+    if lost:
+        detail = " ".join(f"{c}×{n}" for c, n in sorted(lost.items()))
+        warnings.append(f"글머리표 기호가 렌더링 중 누락되었습니다: {detail}. 항목이 빠졌을 수 있으니 확인하세요.")
     if undefined:
         warnings.append(f"글머리표 정의를 찾지 못해 기호 없이 낸 문단이 {undefined}개 있습니다.")
     return warnings
@@ -1226,7 +1224,7 @@ def _read_section_roots(filepath: PathLike) -> "tuple[list, dict[str, int]]":
 def _render_roots(
     roots, cell_br: bool, merge_fill: MergeFill = False, image_ctx=None,
     prune_empty: bool = False, underline_ids: "frozenset[str] | None" = None,
-    bullets: "dict[str, str | None] | None" = None,
+    bullets: "dict | None" = None,
 ) -> tuple[str, set[str], str]:
     """section root들을 (Markdown 문자열, 원본 단어 집합, 원본 ``<hp:t>`` 텍스트)로 변환.
 
@@ -1361,12 +1359,11 @@ def convert(
     """
     roots, sanitized = _read_section_roots(filepath)
     underline_ids: "frozenset[str] | None" = None
-    bullets: "dict[str, str | None]" = {}
     head, header_error = _read_header(filepath)
-    if head is not None:
-        bullets = _bullet_symbols(head)
-        if underline:
-            underline_ids = _underline_ids(head)
+    if head is not None and underline:
+        underline_ids = _underline_ids(head)
+    bullets, expected_bullets, undefined_bullets = _bullet_marks(
+        roots, _bullet_symbols(head) if head is not None else {})
 
     image_ctx = None
     if image_dir is not None:
@@ -1378,6 +1375,8 @@ def convert(
         roots, cell_br=cell_br, merge_fill=merge_fill, image_ctx=image_ctx,
         prune_empty=prune_empty, underline_ids=underline_ids, bullets=bullets,
     )
+    bullet_warnings = _bullet_warnings(expected_bullets, undefined_bullets, markdown)
+    markdown = _BULLET_TAG_RE.sub("", markdown)
     image_count = count_images(roots)
 
     extracted_images = 0
@@ -1435,8 +1434,7 @@ def convert(
         warnings.append(f"header.xml을 읽지 못해 글머리표를 표시하지 못했습니다: {header_error}")
         if underline:
             warnings.append(f"header.xml을 읽지 못해 밑줄을 표시하지 못했습니다: {header_error}")
-    if bullets:
-        warnings.extend(_bullet_loss(roots, bullets, markdown, underline))
+    warnings.extend(bullet_warnings)
     if underline_ids:
         ul_warning = _underline_loss(_underline_source(roots, underline_ids), markdown)
         if ul_warning:
