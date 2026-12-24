@@ -1225,7 +1225,7 @@ def test_word_recall_autonum_letters_inserted(make_hwpx):
 def _note(tag, num, text):
     return (
         f'<hp:ctrl><hp:{tag} number="{num}" suffixChar=")"><hp:subList><hp:p><hp:run><hp:ctrl>'
-        f'<hp:autoNum num="{num}" numType="FOOTNOTE"/></hp:ctrl><hp:t> {text}</hp:t></hp:run></hp:p></hp:subList></hp:{tag}></hp:ctrl>'
+        f'<hp:autoNum num="{num}" numType="{tag.upper()}"/></hp:ctrl><hp:t> {text}</hp:t></hp:run></hp:p></hp:subList></hp:{tag}></hp:ctrl>'
     )
 
 
@@ -1237,6 +1237,17 @@ def test_note_does_not_break_sentence(make_hwpx):
     lines = [ln for ln in to_markdown(make_hwpx(para)).splitlines() if ln]
     assert lines == ["곽민지(2014)2)는 분석했음. 김경민(2022)3)은 도출했음.",
                      "2) 곽민지. (2014). 직무분석.", "3) 김경민. (2022). 워크숍."]
+
+
+@pytest.mark.parametrize("tag", ["footNote", "endNote"])
+@pytest.mark.parametrize("attrs, mark", [
+    ('suffixChar="41"', "1)"), ('prefixChar="47928" suffixChar="65289"', "문1）"), ('suffixChar="0"', "1"), ('suffixChar="."', "1."),
+], ids=["code", "prefix", "zero", "literal"])
+def test_note_mark_from_char_codes(make_hwpx, tag, attrs, mark):
+    """한컴은 각주·미주 번호의 앞뒤 글자를 글자 번호로 저장한다(41은 「)」). hwp2hwpx는 글자 그대로 적는다."""
+    note = _note(tag, 1, "출처").replace('suffixChar=")"', attrs)
+    lines = to_markdown(make_hwpx("<hp:p><hp:run><hp:t>본문</hp:t>" + note + "<hp:t>이다.</hp:t></hp:run></hp:p>")).splitlines()
+    assert [ln for ln in lines if ln] == [f"본문{mark}이다.", f"{mark} 출처"]
 
 
 def test_note_in_cell(make_hwpx):

@@ -359,9 +359,9 @@ def autonum_text(auto_num) -> str:
 
     HWP 캡션의 「<표 Ⅱ-3>」에서 번호 3은 텍스트가 아니라 자동 번호 필드다. 이 요소를
     건너뛰면 정본에 「<표 Ⅱ->」만 남는다(2026-09 2차 검수에서 최종보고서 237곳 실측).
-    표·그림 번호만 풀고 각주 글 앞의 번호(FOOTNOTE)는 :func:`note_lines`가 붙이므로 무시한다.
+    표·그림 번호만 풀고 각주·미주 글 앞의 번호(FOOTNOTE, ENDNOTE)는 :func:`note_lines`가 붙이므로 무시한다.
     """
-    if (auto_num.get("numType") or "").upper() == "FOOTNOTE":
+    if (auto_num.get("numType") or "").upper() in ("FOOTNOTE", "ENDNOTE"):
         return ""
     num = auto_num.get("num") or ""
     fmt = auto_num.find("hp:autoNumFormat", NS)
@@ -372,10 +372,18 @@ def autonum_text(auto_num) -> str:
     return f"{prefix}{num}{suffix}"
 
 
+def _note_char(value: "str | None") -> str:
+    """각주·미주 번호의 앞뒤 글자. 한컴은 글자 번호(``"41"`` = 「)」)로, hwp2hwpx는 글자 그대로 저장한다."""
+    if not value or not value.isdecimal():
+        return value or ""
+    code = int(value)
+    return chr(code) if code <= 0xFFFF and chr(code).isprintable() else ""
+
+
 def note_mark(note) -> str:
-    """각주·미주(``<hp:footNote number="1" suffixChar=")">``)의 본문 표시. 번호가 없으면 빈 문자열."""
+    """각주·미주(``<hp:footNote number="1" suffixChar="41">``)의 본문 표시. 번호가 없으면 빈 문자열."""
     num = note.get("number") or ""
-    return f"{note.get('prefixChar') or ''}{num}{note.get('suffixChar') or ''}" if num else ""
+    return f"{_note_char(note.get('prefixChar'))}{num}{_note_char(note.get('suffixChar'))}" if num else ""
 
 
 def note_lines(note, underline_ids=None, bullets=None) -> "list[str]":
